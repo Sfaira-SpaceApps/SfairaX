@@ -11,6 +11,11 @@ from app.api.endpoints import router
 from app.services import spherex_service as service
 
 
+@pytest.fixture(autouse=True)
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr(service.time, "sleep", Mock())
+
+
 @pytest.fixture
 def client():
     app = FastAPI()
@@ -117,18 +122,17 @@ def test_live_image_download_keeps_live_source(client, monkeypatch):
     assert frame.headers["X-SPHEREx-Source"] == "irsa"
     assert "X-SPHEREx-Example-ID" not in frame.headers
     assert frame.content.startswith(b"\x89PNG")
-    assert get.call_args.kwargs["timeout"] == (3, 8)
+    assert get.call_args.kwargs["timeout"] == (5, 30)
     response.raise_for_status.assert_called_once()
 
 
-def test_oversized_image_download_uses_example(monkeypatch):
+def test_oversized_image_download_does_not_masquerade_as_outage(monkeypatch):
     response = MagicMock()
     response.__enter__.return_value = response
     response.iter_content.return_value = [b"0" * (8 * 1024 * 1024 + 1)]
     monkeypatch.setattr(service.requests, "get", Mock(return_value=response))
-    png, _, _, example = service.render_available_frame("https://example.test/cutout.fits")
-    assert png.startswith(b"\x89PNG")
-    assert example["id"] == "example:1"
+    with pytest.raises(service.SpherexDownloadLimitError):
+        service.render_available_frame("https://example.test/cutout.fits")
 
 
 def test_example_ids_cannot_access_arbitrary_files(client):
@@ -156,7 +160,7 @@ def test_pyvo_session_always_sets_network_timeout(monkeypatch):
     monkeypatch.setattr(requests.Session, "request", request)
     with service._BoundedSession() as session:
         session.get("https://example.test", timeout=None)
-    assert request.call_args.kwargs["timeout"] == (3, 8)
+    assert request.call_args.kwargs["timeout"] == (5, 30)
 
 
 @pytest.mark.parametrize("size", [180, 3600])
@@ -186,3 +190,49 @@ def test_cutout_url_converts_arcseconds_to_degrees():
 def test_api_rejects_invalid_cutout_sizes(client, size):
     assert client.get("/spherexpng", params=dict(
         ra_deg=0, dec_deg=0, cutout_size_i=size)).status_code == 422
+
+
+def test_catalog_transient_timeout_recovers_without_examples(monkeypatch):
+    rows = service.example_observations()
+    rows.meta.clear()
+    response = Mock(status=("OK",), to_table=Mock(return_value=rows))
+    tap = Mock(side_effect=[requests.Timeout(), Mock(search=Mock(return_value=response))])
+    monkeypatch.setattr(service.pyvo.dal, "TAPService", tap)
+    assert service.find_spherex_observations(0, 0) is rows
+    assert tap.call_count == 2
+
+
+def test_image_transient_timeout_recovers_without_examples(monkeypatch):
+    render = Mock(side_effect=[service.SpherexUpstreamError("slow"), (b"png", 0., 1.)])
+    monkeypatch.setattr(service, "render_spherex_frame", render)
+    assert service.render_available_frame("https://example.test/live")[3] is None
+    assert render.call_count == 2
+
+
+def test_query_errors_never_trigger_examples(monkeypatch):
+    monkeypatch.setattr(service.pyvo.dal, "TAPService", Mock(side_effect=service.pyvo.dal.DALQueryError("bad query")))
+    with pytest.raises(service.SpherexUpstreamError, match="rejected"):
+        service.find_spherex_observations(0, 0)
+
+
+def test_large_manifest_is_sampled_across_full_time_range(client, monkeypatch):
+    rows = Table(rows=[(f"ibe/data/spherex/{i}.fits", "unused", 60800. + i / 100, "1")
+                       for i in range(1000)],
+                 names=("artifact_uri", "download_url", "time_bounds_lower", "energy_bandpassname"))
+    monkeypatch.setattr(service, "find_spherex_observations", Mock(return_value=rows))
+    response = client.get("/spherex/observations", params=dict(
+        ra_deg=0, dec_deg=0, time_start="2025-01-01", time_end="2026-01-01", max_frames=8))
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total_frames"] == 1000
+    assert data["sampled"] is True
+    assert len(data["frames"]) == 8
+    assert data["frames"][0]["mjd"] == 60800.
+    assert data["frames"][-1]["mjd"] == 60809.99
+    assert len({f["image_url"] for f in data["frames"]}) == 8
+
+
+def test_frame_limit_is_enforced(client):
+    response = client.get("/spherex/observations", params=dict(
+        ra_deg=0, dec_deg=0, time_start="2025-01-01", time_end="2026-01-01", max_frames=17))
+    assert response.status_code == 422

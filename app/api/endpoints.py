@@ -26,6 +26,8 @@ def spherexpng(
     try:
         png = spherex_service.query_spherex(ra_deg, dec_deg, cutout_size_i, fake_color_theme)
 
+    except spherex_service.SpherexDownloadLimitError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except spherex_service.SpherexNotFoundError as exc:
@@ -35,6 +37,8 @@ def spherexpng(
     return Response(content=png, media_type="image/png")
 
 def _spherex_error(exc):
+    if isinstance(exc, spherex_service.SpherexDownloadLimitError):
+        return HTTPException(status_code=413, detail=str(exc))
     if isinstance(exc, ValueError):
         return HTTPException(status_code=422, detail=str(exc))
     if isinstance(exc, spherex_service.SpherexNotFoundError):
@@ -51,6 +55,7 @@ def get_spherex_observations(
     fake_color_theme: str = Query("gray", max_length=64),
     time_start: date = Query(...),
     time_end: date = Query(...),
+    max_frames: int = Query(16, ge=2, le=16),
 ):
     try:
         if time_start > time_end:
@@ -84,10 +89,17 @@ def get_spherex_observations(
             frames.append(frame)
         if not frames:
             raise spherex_service.SpherexNotFoundError("No observations in this date range.")
-        return {"bandpasses": sorted({f["bandpass"] for f in frames}), "frames": frames,
+        bandpasses = sorted({f["bandpass"] for f in frames})
+        frames.sort(key=lambda frame: frame["mjd"])
+        total_frames = len(frames)
+        if total_frames > max_frames:
+            frames = [frames[round(i * (total_frames - 1) / (max_frames - 1))]
+                      for i in range(max_frames)]
+        return {"bandpasses": bandpasses, "frames": frames,
+                "total_frames": total_frames, "sampled": total_frames > max_frames,
                 "source": "example" if is_example else "irsa",
                 "message": spherex_service.EXAMPLE_MESSAGE if is_example else None}
-    except (ValueError, spherex_service.SpherexNotFoundError, spherex_service.SpherexUpstreamError) as exc:
+    except (ValueError, spherex_service.SpherexNotFoundError, spherex_service.SpherexUpstreamError, spherex_service.SpherexDownloadLimitError) as exc:
         raise _spherex_error(exc) from exc
 
 @router.get("/spherex/frame", response_class=Response)
@@ -132,7 +144,7 @@ def get_spherex_frame(
             "X-SPHEREx-Source": "example" if example else "irsa",
             **({"X-SPHEREx-Example-ID": example["id"]} if example else {}),
         })
-    except (ValueError, spherex_service.SpherexNotFoundError, spherex_service.SpherexUpstreamError) as exc:
+    except (ValueError, spherex_service.SpherexNotFoundError, spherex_service.SpherexUpstreamError, spherex_service.SpherexDownloadLimitError) as exc:
         raise _spherex_error(exc) from exc
 
 @router.get(

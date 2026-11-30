@@ -27,6 +27,10 @@ class SpherexNotFoundError(Exception):
     """No spectral image overlaps the requested position."""
 
 
+class SpherexDownloadLimitError(Exception):
+    """A resource limit, rather than evidence that IRSA is unavailable."""
+
+
 class SpherexUpstreamError(Exception):
     """IRSA could not supply a usable spectral image."""
 
@@ -44,7 +48,7 @@ class _BoundedSession(requests.Session):
     """Apply timeouts to PyVO's catalog and capability requests alike."""
 
     def request(self, method, url, **kwargs):
-        kwargs["timeout"] = (3, 8)
+        kwargs["timeout"] = (5, 30)
         return super().request(method, url, **kwargs)
 
 
@@ -72,16 +76,20 @@ def example_observations():
 
 def render_available_frame(fits_url, fake_color_theme="gray", vmin=None, vmax=None):
     """Return (PNG, lower, upper, example metadata), falling back on I/O failure."""
-    try:
-        rendered = render_spherex_frame(fits_url, fake_color_theme, vmin, vmax)
-        frame = example_frame(fits_url) if str(fits_url).startswith("example:") else None
-    except SpherexUpstreamError:
-        if str(fits_url).startswith("example:"):
-            raise  # A broken deployment must not recurse into fallback.
-        logger.warning("IRSA image unavailable; using bundled SPHEREx example.", exc_info=True)
-        frame = example_manifest()["frames"][0]
-        # Live-image brightness limits do not describe the substituted example.
-        rendered = render_spherex_frame(frame["id"], fake_color_theme)
+    for attempt in range(3):
+        try:
+            rendered = render_spherex_frame(fits_url, fake_color_theme, vmin, vmax)
+            frame = example_frame(fits_url) if str(fits_url).startswith("example:") else None
+            break
+        except SpherexUpstreamError:
+            if str(fits_url).startswith("example:"):
+                raise  # A broken deployment must not recurse into fallback.
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            logger.warning("IRSA image failed after three attempts; using example.", exc_info=True)
+            frame = example_manifest()["frames"][0]
+            rendered = render_spherex_frame(frame["id"], fake_color_theme)
     return (*rendered, frame)
 
 
@@ -216,20 +224,25 @@ WHERE 1 = CONTAINS(POINT('ICRS', {coord.ra.value}, {coord.dec.value}), p.poly)
 {time_filter}
 ORDER BY p.time_bounds_lower, download_url
 """
-    try:
-        with _BoundedSession() as session:
-            service = pyvo.dal.TAPService("https://irsa.ipac.caltech.edu/TAP", session=session)
-            response = service.search(query)
-        if response.status[0] == "OVERFLOW":
-            raise SpherexUpstreamError(
-                "IRSA returned an incomplete result set. Please narrow the date range."
-            )
-        results = response.to_table()
-    except SpherexUpstreamError:
-        raise
-    except Exception as exc:
-        logger.warning("IRSA catalog unavailable; using bundled SPHEREx examples: %s", exc)
-        return example_observations()
+    for attempt in range(3):
+        try:
+            with _BoundedSession() as session:
+                service = pyvo.dal.TAPService("https://irsa.ipac.caltech.edu/TAP", session=session)
+                response = service.search(query)
+            if response.status[0] == "OVERFLOW":
+                raise SpherexUpstreamError(
+                    "IRSA returned an incomplete result set. Please narrow the date range."
+                )
+            results = response.to_table()
+            break
+        except pyvo.dal.DALQueryError as exc:
+            raise SpherexUpstreamError("IRSA rejected the catalog query.") from exc
+        except (requests.RequestException, pyvo.dal.DALServiceError) as exc:
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            logger.warning("IRSA catalog failed after three attempts; using examples: %s", exc)
+            return example_observations()
     if not len(results):
         raise SpherexNotFoundError("No SPHEREx data found coverage for this coordinate.")
     return results
@@ -276,15 +289,17 @@ def render_spherex_frame(fits_url, fake_color_theme="gray", vmin=None, vmax=None
             # or depend on another Vercel instance's temporary files.
             started = time.monotonic()
             content = bytearray()
-            with requests.get(fits_url, stream=True, timeout=(3, 8)) as response:
+            with requests.get(fits_url, stream=True, timeout=(5, 30)) as response:
                 response.raise_for_status()
                 for chunk in response.iter_content(64 * 1024):
                     content.extend(chunk)
-                    if len(content) > 8 * 1024 * 1024 or time.monotonic() - started > 15:
-                        raise SpherexUpstreamError("IRSA cutout exceeded download budget.")
+                    if len(content) > 8 * 1024 * 1024 or time.monotonic() - started > 60:
+                        raise SpherexDownloadLimitError("IRSA cutout exceeded download budget. Try a smaller cutout.")
             source = BytesIO(content)
         with fits.open(source, cache=False) as hdul:
             data = hdul["IMAGE"].data.astype(np.float32)
+    except SpherexDownloadLimitError:
+        raise
     except Exception as e:
         raise SpherexUpstreamError("Error streaming or opening SPHEREx FITS file.") from e
 

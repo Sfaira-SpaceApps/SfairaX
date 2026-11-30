@@ -58,7 +58,7 @@ window.SpherexPlayback = (() => {
         let completed = 0;
         let bytes = 0;
         let failure = null;
-        const timeout = setTimeout(() => current.abort(), 120000);
+        const timeout = setTimeout(() => current.abort(), 300000);
 
         async function worker() {
             while (next < items.length && !current.signal.aborted) {

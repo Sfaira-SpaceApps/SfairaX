@@ -21,6 +21,8 @@ def register_ui(app: FastAPI):
                 step=1, format='%.2f',
             )
 
+            max_frames = ui.number("Preview frames (2–16)", value=16, min=2, max=16, step=1)
+
             with ui.input(
                 "Date range",
                 placeholder="YYYY-MM-DD - YYYY-MM-DD",
@@ -141,6 +143,7 @@ def register_ui(app: FastAPI):
                             "fake_color_theme": color_theme.value,
                             "time_start": start.isoformat(),
                             "time_end": end.isoformat(),
+                            "max_frames": max_frames.value,
                         },
                     )
                     response.raise_for_status()
@@ -163,7 +166,7 @@ def register_ui(app: FastAPI):
                     preload = await ui.run_javascript(
                         f"return await window.SpherexPlayback.load({json.dumps(loaded_frames)}, "
                         f"{json.dumps(image.html_id)}, {json.dumps(frame_label.html_id)})",
-                        timeout=130,
+                        timeout=310,
                     )
                     if preload.get("error"):
                         raise ValueError(preload["error"])
@@ -175,7 +178,11 @@ def register_ui(app: FastAPI):
                     message = response.json().get("message")
                     if preload.get("example") and not message:
                         message = "IRSA image unavailable — displaying labeled example data."
-                    result.set_text(message or f"Loaded {len(loaded_frames)} frames. Ready for playback.")
+                    summary = f"Loaded {len(loaded_frames)} frames. Ready for playback."
+                    if response.json().get("sampled"):
+                        summary = (f"Preview: {len(loaded_frames)} of {response.json()['total_frames']} "
+                                   "observations, sampled across the date range. Ready for playback.")
+                    result.set_text(f"{message} {summary}" if message else summary)
                 else:
                     image.set_visibility(False)
                     frame_label.set_text("No images returned.")

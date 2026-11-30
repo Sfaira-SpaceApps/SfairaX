@@ -22,10 +22,16 @@ dependencies from `pyproject.toml`. Enable Fluid compute for WebSocket support.
 
 ## SPHEREx outage fallback
 
-Playback downloads all frames up front (up to three simultaneous requests) and
+The observations endpoint returns at most 16 frames by default. Larger results
+are evenly sampled in chronological order, preserving the first and last
+observations. `max_frames` accepts 2–16; the UI exposes this as Preview frames.
+The response includes `total_frames` and `sampled`, and the UI labels sampled
+results explicitly. This is a preview, not an export of every observation.
+
+Playback downloads the selected frames up front (up to three simultaneous requests) and
 waits until every image has decoded before enabling Play. Play, Pause, stepping,
 and timing run in the browser, reusing those decoded images without per-frame
-server requests. Initial loading can take longer for large sequences. A 128 MiB
+server requests. Initial loading can take longer on a slow upstream connection. A 128 MiB
 browser budget includes downloaded images and decoded pixels; sequences above
 that budget ask for a shorter date range. Loading a new sequence or leaving the
 page releases the previous images.
@@ -36,8 +42,9 @@ The browser playback checks can be run with Node.js:
 node --test tests/playback.test.cjs
 ```
 
-The app tries IRSA first. Catalog network/service failures or an unusable image
-download switch to real, bundled SPHEREx QR2 example cutouts. Successful empty
+The app tries IRSA up to three times, with short exponential backoff, before
+catalog connection/service failures or failed image downloads switch to real,
+bundled SPHEREx QR2 example cutouts. Catalog query errors do not trigger examples. Successful empty
 queries still report no coverage; invalid inputs and catalog result overflow
 remain errors. Examples ignore the requested coordinates, size and dates.
 The observations response includes `source: "example"`, a warning, and actual
@@ -67,9 +74,12 @@ Setuptools includes the FITS and manifest files as package data, and `vercel.jso
 explicitly includes them in the FastAPI function. `.vercelignore` excludes the
 full-exposure downloads in `build/`.
 
-IRSA calls use 3-second connection and 8-second read timeouts. Image downloads
-also have an 8 MiB input cap and a 15-second elapsed budget checked between
-chunks. These are per-call limits, not an overall request deadline. PNG responses
+IRSA calls use 5-second connection and 30-second read timeouts. Image downloads
+also have an 8 MiB input cap and a 60-second elapsed budget checked between
+chunks. Exceeding an input or download budget returns a 413 error asking for a
+smaller cutout; it does not trigger example fallback. These are per-attempt
+limits, not an overall request deadline. The browser allows five minutes for
+preloading selected frames, subject to the cloud platform’s own request limits. PNG responses
 are generated one frame at a time; fallback response size is tested below
 Vercel's 4.5 MB buffered response limit.
 
